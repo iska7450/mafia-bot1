@@ -5,9 +5,10 @@ from aiogram.filters import Command
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, BotCommand
 from aiogram.client.session.aiohttp import AiohttpSession
 
-TOKEN = "9032545904:AAEUd_-2FEbKX61UWYT57eId9zixiRJEs1A"
+import os
+TOKEN = os.getenv("BOT_TOKEN")
 
-session = AiohttpSession(proxy="http://proxy.server:3128")
+
 bot = Bot(token=TOKEN, session=session)
 dp = Dispatcher()
 
