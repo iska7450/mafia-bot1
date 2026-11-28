@@ -9,7 +9,7 @@ import os
 TOKEN = os.getenv("BOT_TOKEN")
 
 
-bot = Bot(token=TOKEN, session=session)
+bot = Bot(token=TOKEN)
 dp = Dispatcher()
 
 games = {}
