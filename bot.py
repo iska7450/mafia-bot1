@@ -1,14 +1,11 @@
+import os
 import asyncio
 import random
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, BotCommand
-from aiogram.client.session.aiohttp import AiohttpSession
 
-import os
 TOKEN = os.getenv("BOT_TOKEN")
-
-
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
 
@@ -17,6 +14,7 @@ games = {}
 DEFAULT_SETTINGS = {
     "max_fouls": 3,
     "speech_time": 120,
+    "night_time": 60,
     "auto_foul_silence": True,
     "delete_offturn": True,
     "foul_reasons": [
@@ -38,7 +36,9 @@ def get_game(chat_id: int):
             "speech_order": [],
             "current_speaker": None,
             "speaker_spoke": False,
+            "speech_msg_id": None,
             "speech_task": None,
+            "night_task": None,
             "nominees": [],
             "votes": {},
             "night_actions": {},
@@ -62,6 +62,15 @@ async def send_game_msg(chat_id: int, text: str, reply_markup=None):
         reply_markup=reply_markup,
         parse_mode="Markdown"
     )
+
+async def delete_speech_prompt(chat_id: int):
+    game = get_game(chat_id)
+    if game.get("speech_msg_id"):
+        try:
+            await bot.delete_message(chat_id, game["speech_msg_id"])
+        except Exception:
+            pass
+        game["speech_msg_id"] = None
 
 async def is_admin(chat_id: int, user_id: int) -> bool:
     try:
@@ -97,6 +106,9 @@ async def check_win(chat_id: int) -> bool:
     if winner:
         if game["speech_task"]:
             game["speech_task"].cancel()
+        if game["night_task"]:
+            game["night_task"].cancel()
+        await delete_speech_prompt(chat_id)
         game["status"] = "idle"
         roles_reveal = "\n".join([f"№{p['num']} {p['name']} — {p['role']} ({'жив' if p['alive'] else 'выбыл'})" for p in game["players"]])
         await send_game_msg(chat_id, f"🏁 **ИГРА ОКОНЧЕНА!**\n\n{winner}\n\n🎭 **Роли игроков:**\n{roles_reveal}")
@@ -122,6 +134,7 @@ async def give_foul(chat_id: int, num: int, reason: str):
         if game["status"] in ["day_speech", "popil_speech"] and game["current_speaker"] == num:
             if game["speech_task"]:
                 game["speech_task"].cancel()
+            await delete_speech_prompt(chat_id)
             await next_speaker(chat_id)
 
 def settings_kb(settings: dict) -> InlineKeyboardMarkup:
@@ -130,6 +143,7 @@ def settings_kb(settings: dict) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=f"Макс. фолов: {settings['max_fouls']} (1–6)", callback_data="set_fouls")],
         [InlineKeyboardButton(text=f"Время на речь: {settings['speech_time']} сек", callback_data="set_time")],
+        [InlineKeyboardButton(text=f"Время ночи: {settings.get('night_time', 60)} сек", callback_data="set_night_time")],
         [InlineKeyboardButton(text=f"Авто-фол за молчание: {auto_foul}", callback_data="set_autofoul")],
         [InlineKeyboardButton(text=f"Фол/удаление не в свою минуту: {del_off}", callback_data="set_deloff")],
         [InlineKeyboardButton(text="📋 Список причин фолов", callback_data="show_reasons")],
@@ -157,13 +171,17 @@ async def cb_settings(callback: types.CallbackQuery):
         times = list((60, 120, 180, 240, 300, 360, 420, 480))
         idx = (times.index(s["speech_time"]) + 1) % len(times) if s["speech_time"] in times else 0
         s["speech_time"] = times[idx]
+    elif callback.data == "set_night_time":
+        ntimes = list((30, 45, 60, 90, 120))
+        cur = s.get("night_time", 60)
+        idx = (ntimes.index(cur) + 1) % len(ntimes) if cur in ntimes else 0
+        s["night_time"] = ntimes[idx]
     elif callback.data == "set_autofoul":
         s["auto_foul_silence"] = not s["auto_foul_silence"]
     elif callback.data == "set_deloff":
         s["delete_offturn"] = not s["delete_offturn"]
     await callback.message.edit_reply_markup(reply_markup=settings_kb(s))
     await callback.answer()
-
 @dp.callback_query(F.data == "show_reasons")
 async def cb_show_reasons(callback: types.CallbackQuery):
     game = get_game(callback.message.chat.id)
@@ -202,6 +220,8 @@ async def cmd_mafia(message: types.Message):
     game = get_game(message.chat.id)
     if game["speech_task"]:
         game["speech_task"].cancel()
+    if game["night_task"]:
+        game["night_task"].cancel()
     game["status"] = "reg"
     game["thread_id"] = message.message_thread_id
     game["players"] = []
@@ -241,6 +261,7 @@ async def cb_leave(callback: types.CallbackQuery):
         game["players"] = [p for p in game["players"] if p["id"] != callback.from_user.id]
         await callback.message.edit_text(get_reg_text(game["players"]), reply_markup=reg_kb(), parse_mode="Markdown")
     await callback.answer()
+
 def generate_roles(count: int) -> list:
     if count <= 5:
         roles = ["Дон 🎩", "Шериф ⭐️"] + ["Красный 🍎"] * (count - 2)
@@ -324,17 +345,19 @@ async def next_speaker(chat_id: int):
     sec = max(30, game["settings"]["speech_time"] // 2) if is_popil else game["settings"]["speech_time"]
     prefix = "⚖️ **Оправдательная речь (Попил)!**" if is_popil else "🎙 **Минута игрока!**"
 
-    await send_game_msg(
+    msg = await send_game_msg(
         chat_id,
         f"{prefix}\nСлово предоставляется Игроку **№{num}** ({mention_player(p)}).\n⏱ Время: **{sec} сек.** (Фолов: {p['fouls']}/{game['settings']['max_fouls']})",
         reply_markup=speech_kb(num, is_popil=is_popil)
     )
+    game["speech_msg_id"] = msg.message_id
     game["speech_task"] = asyncio.create_task(speech_timer(chat_id, num, sec))
 
 async def speech_timer(chat_id: int, num: int, sec: int):
     await asyncio.sleep(sec)
     game = get_game(chat_id)
     if game["status"] in ["day_speech", "popil_speech"] and game["current_speaker"] == num:
+        await delete_speech_prompt(chat_id)
         await send_game_msg(chat_id, f"⏰ Время Игрока **№{num}** истекло!")
         if not game["speaker_spoke"] and game["settings"]["auto_foul_silence"] and game["status"] == "day_speech":
             await give_foul(chat_id, num, "Молчание в свою минуту (не написал речь)")
@@ -355,7 +378,7 @@ async def cb_pass(callback: types.CallbackQuery):
 
     if game["speech_task"]:
         game["speech_task"].cancel()
-    await callback.message.edit_reply_markup(reply_markup=None)
+    await delete_speech_prompt(chat_id)
     await callback.answer("Речь завершена")
     await next_speaker(chat_id)
 
@@ -367,6 +390,7 @@ async def cmd_skip(message: types.Message):
     if game["status"] in ["day_speech", "popil_speech"] and game["current_speaker"]:
         if game["speech_task"]:
             game["speech_task"].cancel()
+        await delete_speech_prompt(message.chat.id)
         await send_game_msg(message.chat.id, f"⏭ Админ пропустил речь Игрока **№{game['current_speaker']}**.")
         await next_speaker(message.chat.id)
     elif game["status"] == "last_word" and game["current_speaker"]:
@@ -411,6 +435,17 @@ async def cb_nominate(callback: types.CallbackQuery):
         t_player = get_player_by_num(game, target_num)
         await callback.message.edit_text(f"👉 Игрок **№{speaker['num']}** выставил на голосование Игрока **№{target_num} ({t_player['name']})**!", parse_mode="Markdown")
     await callback.answer()
+def render_vote_text(game: dict, is_popil: bool) -> str:
+    title = "⚖️ **ПОВТОРНОЕ ГОЛОСОВАНИЕ (ПОПИЛ)!**" if is_popil else "🗳 **ДНЕВНОЕ ГОЛОСОВАНИЕ!**"
+    cands = ", ".join([f"№{n}" for n in game["nominees"]])
+    lines = [f"{title}\nКандидаты: {cands}\nГолосуют только живые игроки!\n"]
+    if game["votes"]:
+        lines.append("📋 **Кто куда проголосовал:**")
+        for voter_id, target_num in game["votes"].items():
+            voter = get_player_by_id(game, voter_id)
+            if voter:
+                lines.append(f"• №{voter['num']} {voter['name']} ➔ **№{target_num}**")
+    return "\n".join(lines)
 
 async def start_voting(chat_id: int, is_popil: bool = False):
     game = get_game(chat_id)
@@ -433,10 +468,9 @@ async def start_voting(chat_id: int, is_popil: bool = False):
         buttons.append([InlineKeyboardButton(text=f"Против №{n} ({p['name']}) — 0", callback_data=f"vote_{n}")])
     buttons.append([InlineKeyboardButton(text="🛑 Завершить голосование (Админ)", callback_data="end_vote")])
 
-    title = "⚖️ **ПОВТОРНОЕ ГОЛОСОВАНИЕ (ПОПИЛ)!**" if is_popil else "🗳 **ДНЕВНОЕ ГОЛОСОВАНИЕ!**"
     await send_game_msg(
         chat_id,
-        f"{title}\nКандидаты: {', '.join([f'№{n}' for n in game['nominees']])}\nГолосуют только живые игроки!",
+        render_vote_text(game, is_popil),
         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
     )
 
@@ -453,6 +487,7 @@ async def cb_vote(callback: types.CallbackQuery):
 
     target_num = int(callback.data.split("_").pop())
     game["votes"][voter["id"]] = target_num
+    is_popil = (game["status"] == "popil_vote")
 
     counts = {n: 0 for n in game["nominees"]}
     for v_target in game["votes"].values():
@@ -465,12 +500,17 @@ async def cb_vote(callback: types.CallbackQuery):
         buttons.append([InlineKeyboardButton(text=f"Против №{n} ({p['name']}) — {counts[n]}", callback_data=f"vote_{n}")])
     buttons.append([InlineKeyboardButton(text="🛑 Завершить голосование (Админ)", callback_data="end_vote")])
 
-    await callback.message.edit_reply_markup(reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    await callback.message.edit_text(
+        render_vote_text(game, is_popil),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+        parse_mode="Markdown"
+    )
     await callback.answer(f"Ваш голос против №{target_num} учтен!")
 
     alive_count = len([p for p in game["players"] if p["alive"]])
     if len(game["votes"]) >= alive_count:
         await finish_voting(chat_id, callback.message)
+
 @dp.callback_query(F.data == "end_vote")
 async def cb_end_vote(callback: types.CallbackQuery):
     if not await is_admin(callback.message.chat.id, callback.from_user.id):
@@ -493,6 +533,7 @@ async def finish_voting(chat_id: int, msg: types.Message):
         counts[v_target] += 1
     max_votes = max(counts.values())
     leaders = [n for n, c in counts.items() if c == max_votes]
+    alive_count = len([p for p in game["players"] if p["alive"]])
 
     if len(leaders) > 1:
         if not was_popil:
@@ -500,9 +541,13 @@ async def finish_voting(chat_id: int, msg: types.Message):
             game["speech_order"] = leaders.copy()
             game["status"] = "popil_speech"
             names = ", ".join([f"№{n}" for n in leaders])
-            await send_game_msg(chat_id, f"⚖️ **ПОПИЛ!** Голоса разделились: {names}.\nИм дается укороченная речь!")
+            await send_game_msg(chat_id, f"⚖️ **ПОПИЛ!** Голоса разделились: {names}.\nИм дается укороченная речь, затем повторное голосование!")
             return await next_speaker(chat_id)
         else:
+            if len(leaders) >= alive_count:
+                await send_game_msg(chat_id, "⚖️ Голоса вновь разделились между всеми игроками за столом! Автоночь — город засыпает.")
+                return await start_night(chat_id)
+
             game["nominees"] = leaders
             game["status"] = "kick_vote"
             game["votes"] = {}
@@ -574,7 +619,6 @@ async def finish_kick_vote(chat_id: int, msg: types.Message):
     else:
         await send_game_msg(chat_id, "🕊 Большинство за то, чтобы оставить игроков (или ничья). Все остаются за столом!")
         await start_night(chat_id)
-
 async def start_last_word(chat_id: int, nums: list, next_phase: str):
     game = get_game(chat_id)
     if await check_win(chat_id):
@@ -595,20 +639,23 @@ async def next_last_word(chat_id: int):
     num = game["lw_queue"].pop(0)
     p = get_player_by_num(game, num)
     game["current_speaker"] = num
+    sec = game["settings"]["speech_time"]
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="⏭ Закончить прощальную речь", callback_data=f"passlw_{num}")]
     ])
-    await send_game_msg(
+    msg = await send_game_msg(
         chat_id,
-        f"🕯 **Прощальная речь!** Слово дается выбывшему Игроку **№{num}** ({mention_player(p)}). У вас 60 сек.",
+        f"🕯 **Прощальная речь!** Слово дается выбывшему Игроку **№{num}** ({mention_player(p)}). У вас {sec} сек.",
         reply_markup=kb
     )
-    game["speech_task"] = asyncio.create_task(lw_timer(chat_id, num))
+    game["speech_msg_id"] = msg.message_id
+    game["speech_task"] = asyncio.create_task(lw_timer(chat_id, num, sec))
 
-async def lw_timer(chat_id: int, num: int):
-    await asyncio.sleep(60)
+async def lw_timer(chat_id: int, num: int, sec: int):
+    await asyncio.sleep(sec)
     game = get_game(chat_id)
     if game["status"] == "last_word" and game["current_speaker"] == num:
+        await delete_speech_prompt(chat_id)
         await send_game_msg(chat_id, f"⏰ Время прощальной речи Игрока **№{num}** вышло.")
         await next_last_word(chat_id)
 
@@ -624,7 +671,7 @@ async def cb_pass_lw(callback: types.CallbackQuery):
         return await callback.answer("⛔ Завершить может только сам игрок!", show_alert=True)
     if game["speech_task"]:
         game["speech_task"].cancel()
-    await callback.message.edit_reply_markup(reply_markup=None)
+    await delete_speech_prompt(chat_id)
     await callback.answer("Прощальная речь окончена")
     await next_last_word(chat_id)
 
@@ -636,22 +683,48 @@ async def start_night(chat_id: int):
     game["current_speaker"] = None
     game["night_actions"] = {"kill": None, "don": None, "sheriff": None}
     alive = [p for p in game["players"] if p["alive"]]
-    await send_game_msg(chat_id, "🌃 **ГОРОД ЗАСЫПАЕТ!** Мафия, Дон и Шериф делают выбор в личке бота...")
+    night_sec = game["settings"].get("night_time", 60)
+
+    await send_game_msg(chat_id, f"🌃 **ГОРОД ЗАСЫПАЕТ на {night_sec} сек.!**\nМафия, Дон и Шериф делают выбор в личке бота (черные могут общаться между собой через бота)...")
+
+    don_alive = any("Дон" in p["role"] for p in alive)
+    shooter_assigned = False
 
     for p in alive:
         if "Дон" in p["role"]:
-            kb_kill = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"🔫 Стрелять в №{t['num']} ({t['name']})", callback_data=f"n_kill_{chat_id}_{t['num']}")] for t in alive])
-            await bot.send_message(p["id"], "🔫 **Ночь! Выберите жертву мафии:**", reply_markup=kb_kill, parse_mode="Markdown")
+            kb_kill = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"🔫 Убить №{t['num']} ({t['name']})", callback_data=f"n_kill_{chat_id}_{t['num']}")] for t in alive])
+            await bot.send_message(p["id"], "🔫 **Ночь! Вы (Дон) выбираете жертву мафии:**\n💬 *Напишите сообщение в этот чат — оно перешлется напарникам!*", reply_markup=kb_kill, parse_mode="Markdown")
             kb_don = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"🎩 Проверить на Шерифа №{t['num']}", callback_data=f"n_don_{chat_id}_{t['num']}")] for t in alive if t["id"] != p["id"]])
             await bot.send_message(p["id"], "🎩 **Кого проверяем на Шерифа?**", reply_markup=kb_don, parse_mode="Markdown")
-        elif "Черный" in p["role"] and not any("Дон" in x["role"] and x["alive"] for x in alive):
-            kb_kill = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"🔫 Стрелять в №{t['num']} ({t['name']})", callback_data=f"n_kill_{chat_id}_{t['num']}")] for t in alive])
-            await bot.send_message(p["id"], "🔫 **Дон выбыл, стреляете вы!**", reply_markup=kb_kill, parse_mode="Markdown")
+        elif "Черный" in p["role"]:
+            if not don_alive and not shooter_assigned:
+                shooter_assigned = True
+                kb_kill = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"🔫 Убить №{t['num']} ({t['name']})", callback_data=f"n_kill_{chat_id}_{t['num']}")] for t in alive])
+                await bot.send_message(p["id"], "🔫 **Дон выбыл, выстрел перешел к вам!**\n💬 *Пишите сюда, чтобы общаться с черными ночью.*", reply_markup=kb_kill, parse_mode="Markdown")
+            else:
+                await bot.send_message(p["id"], "🌑 **Наступила ночь!** Жертву выбирает Дон.\n💬 *Напишите сообщение в этот чат — оно перешлется всей черной команде!*", parse_mode="Markdown")
         elif "Шериф" in p["role"]:
             kb_sh = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"⭐️ Проверить №{t['num']} ({t['name']})", callback_data=f"n_sh_{chat_id}_{t['num']}")] for t in alive if t["id"] != p["id"]])
             await bot.send_message(p["id"], "⭐️ **Ночь! Кого проверяем на цвет?**", reply_markup=kb_sh, parse_mode="Markdown")
 
-    await check_night_complete(chat_id)
+    game["night_task"] = asyncio.create_task(night_timer(chat_id, night_sec))
+
+async def night_timer(chat_id: int, sec: int):
+    await asyncio.sleep(sec)
+    game = get_game(chat_id)
+    if game["status"] != "night":
+        return
+
+    victim_num = game["night_actions"].get("kill")
+    if victim_num:
+        victim = get_player_by_num(game, victim_num)
+        victim["alive"] = False
+        await send_game_msg(chat_id, f"🌅 **ГОРОД ПРОСЫПАЕТСЯ!**\nЭтой ночью был убит Игрок **№{victim['num']}** ({mention_player(victim)})! 💀")
+        await start_last_word(chat_id, [victim["num"]], next_phase="day")
+    else:
+        await send_game_msg(chat_id, "🌅 **ГОРОД ПРОСЫПАЕТСЯ!**\nЭтой ночью никто не погиб!")
+        await start_day(chat_id)
+
 @dp.callback_query(F.data.startswith("n_"))
 async def cb_night_action(callback: types.CallbackQuery):
     data = callback.data.split("_")
@@ -661,14 +734,13 @@ async def cb_night_action(callback: types.CallbackQuery):
     game = get_game(chat_id)
 
     if game["status"] != "night":
-        return await callback.answer(f"Ночь уже закончилась! (статус: {game['status']})", show_alert=True)
-
+        return await callback.answer("Ночь уже закончилась!", show_alert=True)
     target = get_player_by_num(game, target_num)
     actor = get_player_by_id(game, callback.from_user.id)
 
     if action == "kill":
         game["night_actions"]["kill"] = target_num
-        await callback.message.edit_text(f"🔫 Выстрел назначен на Игрока **№{target_num}**.", parse_mode="Markdown")
+        await callback.message.edit_text(f"🔫 Выстрел назначен на Игрока **№{target_num} ({target['name']})**.", parse_mode="Markdown")
     elif action == "don":
         game["night_actions"]["don"] = target_num
         is_sh = "ДА, это Шериф! ⭐️" if "Шериф" in target["role"] else "Нет, это не Шериф."
@@ -680,27 +752,28 @@ async def cb_night_action(callback: types.CallbackQuery):
         actor["checks"].append(f"Ночь {game['day_num']}: №{target_num} — {color}")
         await callback.message.edit_text(f"⭐️ Проверка №{target_num}: **{color}**", parse_mode="Markdown")
     await callback.answer()
-    await check_night_complete(chat_id)
 
-async def check_night_complete(chat_id: int):
-    game = get_game(chat_id)
-    alive = [p for p in game["players"] if p["alive"]]
-    need_kill = any(("Дон" in p["role"] or "Черный" in p["role"]) for p in alive)
-    need_don = any("Дон" in p["role"] for p in alive)
-    need_sh = any("Шериф" in p["role"] for p in alive)
-    na = game["night_actions"]
-
-    if (not need_kill or na["kill"] is not None) and (not need_don or na["don"] is not None) and (not need_sh or na["sheriff"] is not None):
-        await asyncio.sleep(2)
-        victim_num = na["kill"]
-        if victim_num:
-            victim = get_player_by_num(game, victim_num)
-            victim["alive"] = False
-            await send_game_msg(chat_id, f"🌅 **ГОРОД ПРОСЫПАЕТСЯ!**\nЭтой ночью был убит Игрок **№{victim['num']}** ({mention_player(victim)})! 💀")
-            await start_last_word(chat_id, [victim["num"]], next_phase="day")
-        else:
-            await send_game_msg(chat_id, "🌅 **ГОРОД ПРОСЫПАЕТСЯ!**\nЭтой ночью никто не погиб!")
-            await start_day(chat_id)
+@dp.message(F.chat.type == "private")
+async def private_mafia_chat(message: types.Message):
+    if not message.text or message.text.startswith("/"):
+        return
+    user_id = message.from_user.id
+    for game in games.values():
+        if game["status"] == "night":
+            sender = get_player_by_id(game, user_id)
+            if sender and sender["alive"] and ("Дон" in sender["role"] or "Черный" in sender["role"]):
+                role_label = "дон" if "Дон" in sender["role"] else "черный"
+                mafia_mates = [
+                    p for p in game["players"]
+                    if p["alive"] and ("Дон" in p["role"] or "Черный" in p["role"])
+                ]
+                for mate in mafia_mates:
+                    tag = f"{sender['name']}(ты)" if mate["id"] == user_id else f"{sender['name']}({role_label})"
+                    try:
+                        await bot.send_message(mate["id"], f"🌑 **{tag}** {message.text}", parse_mode="Markdown")
+                    except Exception:
+                        pass
+                return
 
 @dp.message(Command("foul"))
 async def cmd_foul(message: types.Message):
