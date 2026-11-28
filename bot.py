@@ -654,14 +654,15 @@ async def start_night(chat_id: int):
     await check_night_complete(chat_id)
 @dp.callback_query(F.data.startswith("n_"))
 async def cb_night_action(callback: types.CallbackQuery):
-    parts = callback.data.split("_")
-    action = parts.pop(1)
-    chat_id = int(parts.pop(1))
-    target_num = int(parts.pop(1))
+    data = callback.data.split("_")
+    action = data.pop(1)
+    chat_id = int(data.pop(1))
+    target_num = int(data.pop(1))
     game = get_game(chat_id)
 
     if game["status"] != "night":
-        return await callback.answer("Ночь уже закончилась!", show_alert=True)
+        return await callback.answer(f"Ночь уже закончилась! (статус: {game['status']})", show_alert=True)
+
     target = get_player_by_num(game, target_num)
     actor = get_player_by_id(game, callback.from_user.id)
 
