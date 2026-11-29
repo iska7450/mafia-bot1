@@ -1,17 +1,190 @@
 import os
+import json
 import asyncio
 import random
+from datetime import datetime
+import gspread
+from google.oauth2.service_account import Credentials
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, BotCommand
 
 TOKEN = os.getenv("BOT_TOKEN")
+SHEET_ID = os.getenv("SHEET_ID")
+SHEET_URL = os.getenv("SHEET_URL", "")
+JUDGES = [int(x.strip()) for x in os.getenv("JUDGES", "").split(",") if x.strip().isdigit()]
+
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
 
 games = {}
+last_finished_games = {}
 
-DEFAULT_SETTINGS = {
+# --- ПОДКЛЮЧЕНИЕ К GOOGLE ТАБЛИЦЕ ---
+def get_sheets():
+    creds_raw = os.getenv("GOOGLE_CREDS_JSON")
+    if not creds_raw or not SHEET_ID:
+        return None, None
+    creds_dict = json.loads(creds_raw)
+    scopes = [
+        "https://" + "://googleapis.com" + "/auth/spreadsheets",
+        "https://" + "://googleapis.com" + "/auth/drive"
+    ]
+    creds = Credentials.from_service_account_info(creds_dict, scopes=scopes)
+    client = gspread.authorize(creds)
+    wb = client.open_by_key(SHEET_ID)
+    rating_ws = wb.worksheet("Рейтинг")
+    try:
+        log_ws = wb.worksheet("Лог допов")
+    except Exception:
+        log_ws = wb.add_worksheet(title="Лог допов", rows=1000, cols=6)
+        log_ws.append_row(["Дата", "Судья", "Игрок", "Роль", "Баллы", "Причина"])
+    return rating_ws, log_ws
+
+def parse_num(val) -> float:
+    if not val:
+        return 0.0
+    try:
+        return float(str(val).replace(",", ".").replace("%", "").strip())
+    except Exception:
+        return 0.0
+
+def sync_game_results(players: list, winner_side: str):
+    rating_ws, _ = get_sheets()
+    if not rating_ws:
+        return
+    rows = rating_ws.get_all_values()
+    if not rows:
+        headers = [
+            "User ID", "Игрок", "Игры", "Победы", "Винрейт",
+            "Очки x VR", "Очки", "Доп. баллы", "Ср. балл",
+            "Игр за Дона", "Игр за Черного", "Игр за Шерифа",
+            "Допы Красным", "Допы Черным", "Допы Шерифом", "Допы Доном"
+        ]
+        rows = [headers]
+
+    data_rows = rows[1:]
+    for p in players:
+        uid_str = str(p["id"])
+        pname = p["name"]
+        role = p["role"]
+        is_black = ("Дон" in role or "Черный" in role)
+        won = (winner_side == "black" and is_black) or (winner_side == "red" and not is_black)
+
+        found_idx = None
+        for i, r in enumerate(data_rows):
+            if len(r) > 0 and r[0].strip() == uid_str:
+                found_idx = i
+                break
+        if found_idx is None:
+            for i, r in enumerate(data_rows):
+                if len(r) > 1 and r[1].strip().lower() == pname.strip().lower():
+                    found_idx = i
+                    break
+
+        if found_idx is not None:
+            r = data_rows[found_idx]
+            while len(r) < 16:
+                r.append("0")
+            r[0] = uid_str
+            r[1] = pname
+            g_cnt = int(parse_num(r[2])) + 1
+            w_cnt = int(parse_num(r[3])) + (1 if won else 0)
+            pts = round(parse_num(r[6]) + (1.0 if won else 0.0), 2)
+            don_cnt = int(parse_num(r[9])) + (1 if "Дон" in role else 0)
+            maf_cnt = int(parse_num(r[10])) + (1 if "Черный" in role else 0)
+            sh_cnt = int(parse_num(r[11])) + (1 if "Шериф" in role else 0)
+
+            r[2], r[3], r[6] = g_cnt, w_cnt, pts
+            r[9], r[10], r[11] = don_cnt, maf_cnt, sh_cnt
+        else:
+            g_cnt = 1
+            w_cnt = 1 if won else 0
+            pts = 1.0 if won else 0.0
+            new_r = [
+                uid_str, pname, g_cnt, w_cnt, "", "", pts, 0.0, "",
+                1 if "Дон" in role else 0,
+                1 if "Черный" in role else 0,
+                1 if "Шериф" in role else 0,
+                0.0, 0.0, 0.0, 0.0
+            ]
+            data_rows.append(new_r)
+
+    data_rows.sort(
+        key=lambda r: parse_num(r[6]) * (parse_num(r[3]) / max(1, parse_num(r[2]))),
+        reverse=True
+    )
+
+    final_rows = [rows[0]]
+    for idx, r in enumerate(data_rows, start=2):
+        r[4] = f'=ROUND(D{idx}/C{idx}*100; 0)&"%"'
+        r[5] = f'=ROUND(G{idx}*(D{idx}/C{idx}); 2)'
+        r[8] = f'=ROUND(G{idx}/C{idx}; 2)'
+        final_rows.append(r[:16])
+
+    rating_ws.clear()
+    rating_ws.update(final_rows, value_input_option="USER_ENTERED")
+
+def apply_bonus_to_sheet(target_uid: str, target_name: str, role_type: str, amount: float, judge_name: str, reason: str):
+    rating_ws, log_ws = get_sheets()
+    if not rating_ws:
+        return False
+    rows = rating_ws.get_all_values()
+    if len(rows) < 2:
+        return False
+
+    data_rows = rows[1:]
+    found_idx = None
+    for i, r in enumerate(data_rows):
+        if target_uid and len(r) > 0 and r[0].strip() == str(target_uid):
+            found_idx = i
+            break
+    if found_idx is None:
+        for i, r in enumerate(data_rows):
+            if len(r) > 1 and r[1].strip().lower() == target_name.strip().lower():
+                found_idx = i
+                break
+
+    if found_idx is None:
+        return False
+
+    r = data_rows[found_idx]
+    while len(r) < 16:
+        r.append("0")
+    if target_uid:
+        r[0] = str(target_uid)
+
+    r[6] = round(parse_num(r[6]) + amount, 2)
+    r[7] = round(parse_num(r[7]) + amount, 2)
+
+    if role_type in ("red", "sheriff"):
+        r[12] = round(parse_num(r[12]) + amount, 2)
+    if role_type in ("black", "don"):
+        r[13] = round(parse_num(r[13]) + amount, 2)
+    if role_type == "sheriff":
+        r[14] = round(parse_num(r[14]) + amount, 2)
+    if role_type == "don":
+        r[15] = round(parse_num(r[15]) + amount, 2)
+
+    data_rows.sort(
+        key=lambda x: parse_num(x[6]) * (parse_num(x[3]) / max(1, parse_num(x[2]))),
+        reverse=True
+    )
+    final_rows = [rows[0]]
+    for idx, x in enumerate(data_rows, start=2):
+        x[4] = f'=ROUND(D{idx}/C{idx}*100; 0)&"%"'
+        x[5] = f'=ROUND(G{idx}*(D{idx}/C{idx}); 2)'
+        x[8] = f'=ROUND(G{idx}/C{idx}; 2)'
+        final_rows.append(x[:16])
+
+    rating_ws.clear()
+    rating_ws.update(final_rows, value_input_option="USER_ENTERED")
+
+    if log_ws:
+        now_str = datetime.now().strftime("%d.%m.%Y %H:%M")
+        log_ws.append_row([now_str, judge_name, r[1], role_type, amount, reason])
+    return True
+    DEFAULT_SETTINGS = {
     "max_fouls": 3,
     "speech_time": 120,
     "night_time": 60,
@@ -99,10 +272,13 @@ async def check_win(chat_id: int) -> bool:
     mafia = [p for p in alive if "Дон" in p["role"] or "Черный" in p["role"]]
     town = [p for p in alive if "Красный" in p["role"] or "Шериф" in p["role"]]
     winner = None
+    winner_side = None
     if len(mafia) == 0:
         winner = "🍎 **ПОБЕДА КРАСНЫХ!** Все черные игроки выведены из игры!"
+        winner_side = "red"
     elif len(mafia) >= len(town):
         winner = "🔫 **ПОБЕДА ЧЕРНЫХ!** Мафия захватила город!"
+        winner_side = "black"
     if winner:
         if game["speech_task"]:
             game["speech_task"].cancel()
@@ -110,11 +286,209 @@ async def check_win(chat_id: int) -> bool:
             game["night_task"].cancel()
         await delete_speech_prompt(chat_id)
         game["status"] = "idle"
+        last_finished_games[chat_id] = [p.copy() for p in game["players"]]
+
+        try:
+            await asyncio.to_thread(sync_game_results, game["players"], winner_side)
+            sync_note = "\n📊 *Результаты автоматически записаны в таблицу рейтинга!*"
+        except Exception:
+            sync_note = ""
+
         roles_reveal = "\n".join([f"№{p['num']} {p['name']} — {p['role']} ({'жив' if p['alive'] else 'выбыл'})" for p in game["players"]])
-        await send_game_msg(chat_id, f"🏁 **ИГРА ОКОНЧЕНА!**\n\n{winner}\n\n🎭 **Роли игроков:**\n{roles_reveal}")
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="⚖️ Начислить доп. баллы (Судья)", callback_data="judge_menu")]
+        ])
+        await send_game_msg(
+            chat_id,
+            f"🏁 **ИГРА ОКОНЧЕНА!**\n\n{winner}\n\n🎭 **Роли игроков:**\n{roles_reveal}{sync_note}",
+            reply_markup=kb
+        )
         return True
     return False
 
+# --- МЕНЮ СУДЬИ ПОСЛЕ ИГРЫ И КОМАНДА /dop ---
+@dp.callback_query(F.data == "judge_menu")
+async def cb_judge_menu(callback: types.CallbackQuery):
+    if callback.from_user.id not in JUDGES:
+        return await callback.answer("⛔ Доступно только главным судьям!", show_alert=True)
+    chat_id = callback.message.chat.id
+    players = last_finished_games.get(chat_id)
+    if not players:
+        return await callback.answer("Нет данных о последней игре!", show_alert=True)
+
+    buttons = []
+    for p in players:
+        buttons.append([InlineKeyboardButton(text=f"№{p['num']} {p['name']} ({p['role']})", callback_data=f"jdg_p_{p['num']}")])
+    buttons.append([InlineKeyboardButton(text="Закрыть панель судьи", callback_data="jdg_close")])
+    await callback.message.answer("⚖️ **Судейская панель:** выберите игрока для начисления доп. балла:", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons), parse_mode="Markdown")
+    await callback.answer()
+
+@dp.callback_query(F.data.startswith("jdg_p_"))
+async def cb_judge_pick_player(callback: types.CallbackQuery):
+    if callback.from_user.id not in JUDGES:
+        return await callback.answer("⛔ Только для судей!", show_alert=True)
+    num = int(callback.data.split("_").pop())
+    amounts = ["-0.5", "-0.3", "+0.2", "+0.3", "+0.4", "+0.5", "+0.7", "+1.0"]
+    row1 = [InlineKeyboardButton(text=a, callback_data=f"jdg_val_{num}_{a}") for a in amounts[:4]]
+    row2 = [InlineKeyboardButton(text=a, callback_data=f"jdg_val_{num}_{a}") for a in amounts[4:]]
+    kb = InlineKeyboardMarkup(inline_keyboard=[row1, row2, [InlineKeyboardButton(text="⬅️ Назад", callback_data="judge_menu")]])
+    await callback.message.edit_text(f"⚖️ Выберите размер доп. балла для Игрока **№{num}**:", reply_markup=kb, parse_mode="Markdown")
+    await callback.answer()
+
+@dp.callback_query(F.data.startswith("jdg_val_"))
+async def cb_judge_apply_val(callback: types.CallbackQuery):
+    if callback.from_user.id not in JUDGES:
+        return await callback.answer("⛔ Только для судей!", show_alert=True)
+    parts = callback.data.split("_")
+    num = int(parts.pop(2))
+    val = float(parts.pop(2))
+    chat_id = callback.message.chat.id
+    players = last_finished_games.get(chat_id, [])
+    target = next((p for p in players if p["num"] == num), None)
+    if not target:
+        return await callback.answer("Игрок не найден!", show_alert=True)
+
+    role_str = target["role"]
+    if "Дон" in role_str:
+        r_type = "don"
+    elif "Черный" in role_str:
+        r_type = "black"
+    elif "Шериф" in role_str:
+        r_type = "sheriff"
+    else:
+        r_type = "red"
+
+    ok = await asyncio.to_thread(
+        apply_bonus_to_sheet, str(target["id"]), target["name"], r_type, val, callback.from_user.full_name, "По итогам игры"
+    )
+    if ok:
+        sign = "+" if val > 0 else ""
+        await callback.message.edit_text(
+            f"✅ Судья **{callback.from_user.full_name}** начислил **{sign}{val}** доп. балла игроку **{target['name']}** ({role_str})!",
+            parse_mode="Markdown"
+        )
+    else:
+        await callback.message.edit_text("❌ Ошибка записи в Google Таблицу. Проверьте настройки.")
+    await callback.answer()
+
+@dp.callback_query(F.data == "jdg_close")
+async def cb_judge_close(callback: types.CallbackQuery):
+    await callback.message.delete()
+
+@dp.message(Command("dop"))
+async def cmd_dop(message: types.Message):
+    if message.from_user.id not in JUDGES:
+        return await message.answer("⛔ Команда доступна только главным судьям.")
+    parts = message.text.split(maxsplit=3)
+    if len(parts) < 3:
+        return await message.answer("Формат: `/dop Имя_Игрока 0.5 Причина`\nПример: `/dop Детектив 0.4 Идеальное вскрытие`", parse_mode="Markdown")
+    target_name = parts
+    try:
+        amount = float(parts.replace(",", "."))
+    except ValueError:
+        return await message.answer("❌ Укажите число баллов (например: `0.5` или `-0.3`).", parse_mode="Markdown")
+    reason = parts if len(parts) > 3 else "Решение судьи"
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🍎 За Красного", callback_data=f"fdop_red_{amount}_{target_name}_{reason[:20]}"),
+         InlineKeyboardButton(text="🔫 За Черного", callback_data=f"fdop_black_{amount}_{target_name}_{reason[:20]}")],
+        [InlineKeyboardButton(text="⭐️ За Шерифа", callback_data=f"fdop_sheriff_{amount}_{target_name}_{reason[:20]}"),
+         InlineKeyboardButton(text="🎩 За Дона", callback_data=f"fdop_don_{amount}_{target_name}_{reason[:20]}")]
+    ])
+    await message.answer(f"⚖️ Начисляем **{amount}** игроку **{target_name}**.\nЗа какую карту?", reply_markup=kb, parse_mode="Markdown")
+
+@dp.callback_query(F.data.startswith("fdop_"))
+async def cb_fast_dop(callback: types.CallbackQuery):
+    if callback.from_user.id not in JUDGES:
+        return await callback.answer("⛔ Только для судей!", show_alert=True)
+    parts = callback.data.split("_", 4)
+    r_type = parts
+    amount = float(parts)
+    target_name = parts
+    reason = parts
+
+    ok = await asyncio.to_thread(
+        apply_bonus_to_sheet, "", target_name, r_type, amount, callback.from_user.full_name, reason
+    )
+    if ok:
+        sign = "+" if amount > 0 else ""
+        await callback.message.edit_text(
+            f"✅ Судья **{callback.from_user.full_name}** начислил **{sign}{amount}** игроку **{target_name}** ({r_type}).\nПричина: *{reason}*",
+            parse_mode="Markdown"
+        )
+    else:
+        await callback.message.edit_text(f"❌ Игрок **{target_name}** не найден в таблице «Рейтинг»!", parse_mode="Markdown")
+    await callback.answer()
+
+# --- КОМАНДЫ /top И /stats ---
+@dp.message(Command("top"))
+async def cmd_top(message: types.Message):
+    rating_ws, _ = get_sheets()
+    if not rating_ws:
+        return await message.answer("❌ Google Таблица не подключена.")
+    rows = await asyncio.to_thread(rating_ws.get_all_values)
+    if len(rows) < 2:
+        return await message.answer("📊 Таблица рейтинга пока пуста.")
+    data = rows[1:]
+    lines = ["🏆 **ТОП-10 ИГРОКОВ ЛИГИ (по Очки × VR):**\n"]
+    for idx, r in enumerate(data[:10], start=1):
+        while len(r) < 16:
+            r.append("0")
+        medal = "🥇" if idx == 1 else ("🥈" if idx == 2 else ("🥉" if idx == 3 else f"**{idx}.**"))
+        p_name, p_idx, p_pts, p_vr, p_gms = r[1], r[5], r[6], r[4], r[2]
+        lines.append(f"{medal} **{p_name}** — `{p_idx}` *(Очки: {p_pts}, VR: {p_vr}, Игр: {p_gms})*")
+
+    def best_by_col(col_idx):
+        best_r = max(data, key=lambda x: parse_num(x[col_idx]) if len(x) > col_idx else -999)
+        return f"{best_r[1]} ({best_r[col_idx]})"
+
+    lines.append("\n🌟 **НОМИНАЦИИ СЕЗОНА:**")
+    lines.append(f"• MVP по допам: **{best_by_col(7)}**")
+    lines.append(f"• Лучший красный: **{best_by_col(12)}**")
+    lines.append(f"• Лучший черный: **{best_by_col(13)}**")
+    lines.append(f"• Лучший шериф: **{best_by_col(14)}**")
+    lines.append(f"• Лучший дон: **{best_by_col(15)}**")
+
+    kb = None
+    if SHEET_URL:
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📊 Открыть полную Google Таблицу", url=SHEET_URL)]])
+    await message.answer("\n".join(lines), reply_markup=kb, parse_mode="Markdown")
+
+@dp.message(Command("stats"))
+async def cmd_stats(message: types.Message):
+    rating_ws, _ = get_sheets()
+    if not rating_ws:
+        return await message.answer("❌ Google Таблица не подключена.")
+    rows = await asyncio.to_thread(rating_ws.get_all_values)
+    data = rows[1:]
+    uid_str = str(message.from_user.id)
+    uname = message.from_user.full_name.lower()
+
+    found_pos = None
+    found_row = None
+    for idx, r in enumerate(data, start=1):
+        if (len(r) > 0 and r[0].strip() == uid_str) or (len(r) > 1 and r[1].strip().lower() == uname):
+            found_pos = idx
+            found_row = r
+            break
+
+    if not found_row:
+        return await message.answer("🤷‍♂️ Тебя пока нет в таблице рейтинга. Сыграй хотя бы одну партию!")
+
+    while len(found_row) < 16:
+        found_row.append("0")
+
+    text = (
+        f"📊 **Статистика игрока {found_row[1]}**\n\n"
+        f"🏅 Место в рейтинге: **#{found_pos} из {len(data)}**\n"
+        f"⭐️ Индекс (Очки × VR): **{found_row[5]}**\n"
+        f"🎮 Игр: **{found_row[2]}** | Побед: **{found_row[3]}** ({found_row[4]})\n"
+        f"💰 Всего очков: **{found_row[6]}** (Доп. баллы: **{found_row[7]}**)\n"
+        f"📈 Средний балл: **{found_row[8]}**\n\n"
+        f"🎭 **Активные карты:** Дон ({found_row[9]}), Черный ({found_row[10]}), Шериф ({found_row[11]})\n"
+        f"🔥 **Допы по ролям:** Красный ({found_row[12]}), Черный ({found_row[13]}), Шериф ({found_row[14]}), Дон ({found_row[15]})"
+    )
+    await message.answer(text, parse_mode="Markdown")
 async def give_foul(chat_id: int, num: int, reason: str):
     game = get_game(chat_id)
     p = get_player_by_num(game, num)
@@ -182,6 +556,7 @@ async def cb_settings(callback: types.CallbackQuery):
         s["delete_offturn"] = not s["delete_offturn"]
     await callback.message.edit_reply_markup(reply_markup=settings_kb(s))
     await callback.answer()
+
 @dp.callback_query(F.data == "show_reasons")
 async def cb_show_reasons(callback: types.CallbackQuery):
     game = get_game(callback.message.chat.id)
@@ -297,7 +672,6 @@ async def cb_start_game(callback: types.CallbackQuery):
 
     await callback.message.edit_text("🎲 **Роли розданы в личные сообщения!** Игра начинается.", parse_mode="Markdown")
     await start_day(chat_id)
-
 async def start_day(chat_id: int):
     game = get_game(chat_id)
     if await check_win(chat_id):
@@ -396,6 +770,7 @@ async def cmd_skip(message: types.Message):
     elif game["status"] == "last_word" and game["current_speaker"]:
         if game["speech_task"]:
             game["speech_task"].cancel()
+        await delete_speech_prompt(message.chat.id)
         await send_game_msg(message.chat.id, f"⏭ Админ пропустил прощальную речь Игрока **№{game['current_speaker']}**.")
         await next_last_word(message.chat.id)
 
@@ -435,6 +810,7 @@ async def cb_nominate(callback: types.CallbackQuery):
         t_player = get_player_by_num(game, target_num)
         await callback.message.edit_text(f"👉 Игрок **№{speaker['num']}** выставил на голосование Игрока **№{target_num} ({t_player['name']})**!", parse_mode="Markdown")
     await callback.answer()
+
 def render_vote_text(game: dict, is_popil: bool) -> str:
     title = "⚖️ **ПОВТОРНОЕ ГОЛОСОВАНИЕ (ПОПИЛ)!**" if is_popil else "🗳 **ДНЕВНОЕ ГОЛОСОВАНИЕ!**"
     cands = ", ".join([f"№{n}" for n in game["nominees"]])
@@ -564,7 +940,6 @@ async def finish_voting(chat_id: int, msg: types.Message):
         eliminated["alive"] = False
         await send_game_msg(chat_id, f"🔨 Город покидает Игрок **№{eliminated['num']}** ({mention_player(eliminated)})!")
         await start_last_word(chat_id, [eliminated["num"]], next_phase="night")
-
 @dp.callback_query(F.data.startswith("kv_"))
 async def cb_kick_vote(callback: types.CallbackQuery):
     chat_id = callback.message.chat.id
@@ -619,6 +994,7 @@ async def finish_kick_vote(chat_id: int, msg: types.Message):
     else:
         await send_game_msg(chat_id, "🕊 Большинство за то, чтобы оставить игроков (или ничья). Все остаются за столом!")
         await start_night(chat_id)
+
 async def start_last_word(chat_id: int, nums: list, next_phase: str):
     game = get_game(chat_id)
     if await check_win(chat_id):
@@ -763,8 +1139,7 @@ async def private_mafia_chat(message: types.Message):
             sender = get_player_by_id(game, user_id)
             if sender and sender["alive"] and ("Дон" in sender["role"] or "Черный" in sender["role"]):
                 role_label = "дон" if "Дон" in sender["role"] else "черный"
-                mafia_mates = [
-                    p for p in game["players"]
+                mafia_mates = [                    p for p in game["players"]
                     if p["alive"] and ("Дон" in p["role"] or "Черный" in p["role"])
                 ]
                 for mate in mafia_mates:
@@ -889,6 +1264,9 @@ async def cmd_start(message: types.Message):
 async def setup_commands():
     commands = [
         BotCommand(command="mafia", description="Начать набор игроков в Мафию"),
+        BotCommand(command="top", description="Топ-10 игроков и номинации сезона"),
+        BotCommand(command="stats", description="Моя личная статистика в рейтинге"),
+        BotCommand(command="dop", description="Выдать доп. балл (Судья)"),
         BotCommand(command="settings", description="Настройки игры (фолы, таймер)"),
         BotCommand(command="skip", description="Пропустить речь зависшего игрока (Админ)"),
         BotCommand(command="foul", description="Выдать фол игроку (/foul номер)"),
@@ -904,3 +1282,6 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
+
+
