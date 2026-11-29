@@ -184,7 +184,7 @@ def apply_bonus_to_sheet(target_uid: str, target_name: str, role_type: str, amou
         now_str = datetime.now().strftime("%d.%m.%Y %H:%M")
         log_ws.append_row([now_str, judge_name, r[1], role_type, amount, reason])
     return True
-    DEFAULT_SETTINGS = {
+DEFAULT_SETTINGS = {
     "max_fouls": 3,
     "speech_time": 120,
     "night_time": 60,
