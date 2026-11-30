@@ -187,7 +187,7 @@ def apply_bonus_to_sheet(target_uid: str, target_name: str, role_type: str, amou
 DEFAULT_SETTINGS = {
     "max_fouls": 3,
     "speech_time": 120,
-    "night_time": 60,
+    "night_time": 300,
     "auto_foul_silence": True,
     "delete_offturn": True,
     "foul_reasons": [
@@ -328,7 +328,7 @@ async def cb_judge_pick_player(callback: types.CallbackQuery):
     if callback.from_user.id not in JUDGES:
         return await callback.answer("⛔ Только для судей!", show_alert=True)
     num = int(callback.data.split("_").pop())
-    amounts = ["-0.5", "-0.3", "+0.2", "+0.3", "+0.4", "+0.5", "+0.7", "+1.0"]
+    amounts = ["-0.6", "-0.4", "-0.2", "+0.1", "+0.2", "+0.3", "+0.4", "+0.5", "+0.6", "+0.7", "+0.8", "+0.9" "+1.0"]
     row1 = [InlineKeyboardButton(text=a, callback_data=f"jdg_val_{num}_{a}") for a in amounts[:4]]
     row2 = [InlineKeyboardButton(text=a, callback_data=f"jdg_val_{num}_{a}") for a in amounts[4:]]
     kb = InlineKeyboardMarkup(inline_keyboard=[row1, row2, [InlineKeyboardButton(text="⬅️ Назад", callback_data="judge_menu")]])
@@ -505,7 +505,7 @@ async def give_foul(chat_id: int, num: int, reason: str):
         await send_game_msg(chat_id, f"🚫 Игрок **№{p['num']}** ({mention_player(p)}) удален из игры за перебор фолов!")
         if await check_win(chat_id):
             return
-        if game["status"] in ["day_speech", "popil_speech"] and game["current_speaker"] == num:
+        if game["status"] in ["day_speech", "popil_speech", "defense_speech"] and game["current_speaker"] == num:
             if game["speech_task"]:
                 game["speech_task"].cancel()
             await delete_speech_prompt(chat_id)
@@ -546,7 +546,7 @@ async def cb_settings(callback: types.CallbackQuery):
         idx = (times.index(s["speech_time"]) + 1) % len(times) if s["speech_time"] in times else 0
         s["speech_time"] = times[idx]
     elif callback.data == "set_night_time":
-        ntimes = list((30, 45, 60, 90, 120))
+        ntimes = list((60, 120, 180, 240, 300, 360, 420, 480, 540, 600))
         cur = s.get("night_time", 60)
         idx = (ntimes.index(cur) + 1) % len(ntimes) if cur in ntimes else 0
         s["night_time"] = ntimes[idx]
@@ -704,10 +704,12 @@ def speech_kb(speaker_num: int, is_popil: bool = False) -> InlineKeyboardMarkup:
 
 async def next_speaker(chat_id: int):
     game = get_game(chat_id)
-    is_popil = (game["status"] == "popil_speech")
+    is_short = (game["status"] in ["popil_speech", "defense_speech"])
 
     if not game["speech_order"]:
-        return await start_voting(chat_id, is_popil=is_popil)
+        if game["status"] == "day_speech":
+            return await start_defense(chat_id)
+        return await start_voting(chat_id, is_popil=(game["status"] == "popil_speech"))
 
     num = game["speech_order"].pop(0)
     p = get_player_by_num(game, num)
@@ -716,26 +718,32 @@ async def next_speaker(chat_id: int):
 
     game["current_speaker"] = num
     game["speaker_spoke"] = False
-    sec = max(30, game["settings"]["speech_time"] // 2) if is_popil else game["settings"]["speech_time"]
-    prefix = "⚖️ **Оправдательная речь (Попил)!**" if is_popil else "🎙 **Минута игрока!**"
+    sec = max(30, game["settings"]["speech_time"] // 2) if is_short else game["settings"]["speech_time"]
+    if game["status"] == "defense_speech":
+        prefix = "🛡 **Оправдательная речь перед голосованием!**"
+    elif game["status"] == "popil_speech":
+        prefix = "⚖️ **Оправдательная речь (Попил)!**"
+    else:
+        prefix = "🎙 **Минута игрока!**"
 
     msg = await send_game_msg(
         chat_id,
         f"{prefix}\nСлово предоставляется Игроку **№{num}** ({mention_player(p)}).\n⏱ Время: **{sec} сек.** (Фолов: {p['fouls']}/{game['settings']['max_fouls']})",
-        reply_markup=speech_kb(num, is_popil=is_popil)
+        reply_markup=speech_kb(num, is_popil=is_short)
     )
+
     game["speech_msg_id"] = msg.message_id
     game["speech_task"] = asyncio.create_task(speech_timer(chat_id, num, sec))
 
 async def speech_timer(chat_id: int, num: int, sec: int):
     await asyncio.sleep(sec)
     game = get_game(chat_id)
-    if game["status"] in ["day_speech", "popil_speech"] and game["current_speaker"] == num:
+    if game["status"] in ["day_speech", "popil_speech", "defense_speech"] and game["current_speaker"] == num:
         await delete_speech_prompt(chat_id)
         await send_game_msg(chat_id, f"⏰ Время Игрока **№{num}** истекло!")
         if not game["speaker_spoke"] and game["settings"]["auto_foul_silence"] and game["status"] == "day_speech":
             await give_foul(chat_id, num, "Молчание в свою минуту (не написал речь)")
-        if game["status"] in ["day_speech", "popil_speech"] and game["current_speaker"] == num:
+        if game["status"] in ["day_speech", "popil_speech", "defense_speech"] and game["current_speaker"] == num:
             await next_speaker(chat_id)
 
 @dp.callback_query(F.data.startswith("pass_"))
@@ -745,7 +753,7 @@ async def cb_pass(callback: types.CallbackQuery):
     num = int(callback.data.split("_").pop())
     p = get_player_by_num(game, num)
 
-    if game["status"] not in ["day_speech", "popil_speech"] or game["current_speaker"] != num:
+    if game["status"] not in ["day_speech", "popil_speech", "defense_speech"] or game["current_speaker"] != num:
         return await callback.answer("Эта речь уже завершена!", show_alert=True)
     if callback.from_user.id != p["id"]:
         return await callback.answer("⛔ Закончить речь может только сам говорящий игрок!", show_alert=True)
@@ -761,7 +769,7 @@ async def cmd_skip(message: types.Message):
     if message.chat.type == "private" or not await is_admin(message.chat.id, message.from_user.id):
         return
     game = get_game(message.chat.id)
-    if game["status"] in ["day_speech", "popil_speech"] and game["current_speaker"]:
+    if game["status"] in ["day_speech", "popil_speech", "defense_speech"] and game["current_speaker"]:
         if game["speech_task"]:
             game["speech_task"].cancel()
         await delete_speech_prompt(message.chat.id)
@@ -822,6 +830,22 @@ def render_vote_text(game: dict, is_popil: bool) -> str:
             if voter:
                 lines.append(f"• №{voter['num']} {voter['name']} ➔ **№{target_num}**")
     return "\n".join(lines)
+async def start_defense(chat_id: int):
+    game = get_game(chat_id)
+    game["current_speaker"] = None
+
+    if game["day_num"] == 1 and len(game["nominees"]) <= 1:
+        await send_game_msg(chat_id, "⚖️ В первый день выставлено меньше двух кандидатур — голосование не проводится. Город засыпает!")
+        return await start_night(chat_id)
+    if not game["nominees"]:
+        await send_game_msg(chat_id, "⚖️ Никто не выставлен на голосование. Город засыпает!")
+        return await start_night(chat_id)
+
+    game["status"] = "defense_speech"
+    game["speech_order"] = game["nominees"].copy()
+    names = ", ".join([f"№{n}" for n in game["nominees"]])
+    await send_game_msg(chat_id, f"🛡 **ОПРАВДАТЕЛЬНЫЕ РЕЧИ!**\nВыставлены: {names}.\nКаждый кандидат получает слово перед голосованием!")
+    await next_speaker(chat_id)
 
 async def start_voting(chat_id: int, is_popil: bool = False):
     game = get_game(chat_id)
